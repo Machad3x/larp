@@ -3577,14 +3577,14 @@ fn list_at(kept: &Mutex<Vec<Kept>>, runs: &[&HostList], raw: usize) -> Result<Op
 }
 
 /// The k-th marker command of `history` named by the k-th of `notes`
-/// (with where `fault_va` falls in the range it reads), and the count of
-/// marker commands: one other than `notes.len()` means a marker went
-/// without its note (or the reverse), and the names are off.
+/// (with where `fault_va` falls in the range it reads), and what the
+/// report says when the counts of the two differ: a marker went without
+/// its note (or the reverse), and the names are off. Empty when they agree.
 fn named_markers(
     history: &[D3D12_AUTO_BREADCRUMB_OP],
     notes: &[Note],
     fault_va: Option<u64>,
-) -> (Vec<(u32, String)>, usize) {
+) -> (Vec<(u32, String)>, String) {
     let at: Vec<usize> = history
         .iter()
         .enumerate()
@@ -3599,7 +3599,12 @@ fn named_markers(
             (at as u32, format!("{note}{}", place.unwrap_or_default()))
         })
         .collect();
-    (markers, at.len())
+    let off = if at.len() == notes.len() {
+        String::new()
+    } else {
+        format!(" ({} markers, {} notes: names may be off)", at.len(), notes.len())
+    };
+    (markers, off)
 }
 
 /// What a title list submitted holds beside its host list
@@ -11733,7 +11738,7 @@ impl Host {
                 // A list of an earlier submission, kept by pointer: named by it.
                 let list = match (index, ours) {
                     (None, Some(raw)) => match list_at(&KEPT, &[], raw as usize) {
-                        Ok(Some(_)) => format!("kept {raw:?}"),
+                        Ok(Some(_)) => format!("kept {:#x}", raw as usize),
                         Ok(None) => "None".to_owned(),
                         Err(()) => "None (kept lists busy)".to_owned(),
                     },
@@ -11759,15 +11764,17 @@ impl Host {
                 if done < p.BreadcrumbCount && !p.pCommandHistory.is_null() {
                     let history =
                         std::slice::from_raw_parts(p.pCommandHistory, p.BreadcrumbCount as usize);
-                    text.push_str(&format!(
-                        "; a list stopped at command {done} of {} (op {})",
-                        p.BreadcrumbCount, history[done as usize].0
-                    ));
                     let list = p.pCommandList.as_ref().map(|l| l.as_raw() as usize);
+                    text.push_str(&format!(
+                        "; a list stopped at command {done} of {} (op {}), list {:#x}",
+                        p.BreadcrumbCount,
+                        history[done as usize].0,
+                        list.unwrap_or(0)
+                    ));
                     let run = match list.map(|raw| list_at(&KEPT, runs, raw)) {
                         Some(Ok(run)) => run,
                         Some(Err(())) => {
-                            text.push_str(" (notes busy)");
+                            text.push_str(" (kept lists busy)");
                             None
                         }
                         None => None,
@@ -11777,14 +11784,9 @@ impl Host {
                     if let Some((notes, _)) = &run {
                         match held_now(notes) {
                             Some(notes) => {
-                                let count;
-                                (markers, count) = named_markers(history, &notes, fault_va);
-                                if count != notes.len() {
-                                    text.push_str(&format!(
-                                        " ({count} markers, {} notes: names may be off)",
-                                        notes.len()
-                                    ));
-                                }
+                                let off;
+                                (markers, off) = named_markers(history, &notes, fault_va);
+                                text.push_str(&off);
                             }
                             None => text.push_str(" (notes busy)"),
                         }
@@ -19702,13 +19704,14 @@ mod removal_lists_tests {
         let history = [MARK, DRAW, MARK, MARK, DRAW];
         let note = |t: &str| (t.to_owned(), None);
         let notes = [note("draw: sky"), note("pix: Frame"), note("draw: water")];
-        let (markers, count) = named_markers(&history, &notes, None);
-        assert_eq!(count, notes.len());
+        let (markers, off) = named_markers(&history, &notes, None);
+        assert_eq!(off, "");
         assert_eq!(markers.last(), Some(&(3, "draw: water".to_owned())));
         assert!(in_flight(&history, &markers, 4).contains("draw: water"));
-        // A marker set with no note pushed: the counts differ.
-        let (_, count) = named_markers(&history, &notes[..2], None);
-        assert_ne!(count, 2);
+        // A marker set with no note pushed: the report says the names are off.
+        let (markers, off) = named_markers(&history, &notes[..2], None);
+        assert_eq!(off, " (3 markers, 2 notes: names may be off)");
+        assert_eq!(markers.len(), 2);
     }
 
     #[test]
@@ -19716,10 +19719,14 @@ mod removal_lists_tests {
         let kept = Mutex::new(Vec::new());
         let (gone, _) = mock_host_list();
         let at = raw(&gone);
+        // The D3D12 list outlives the host list: no later list can take its
+        // address, so its entry goes for its dead notes, not for the address.
+        let _alive = gone.list.clone();
         keep(&kept, at, &gone.notes, &gone.pipelines);
         drop(gone);
         assert!(matches!(list_at(&kept, &[], at), Ok(None)));
         let (live, _) = mock_host_list();
+        assert_ne!(raw(&live), at);
         keep(&kept, raw(&live), &live.notes, &live.pipelines);
         assert_eq!(kept.lock().unwrap().len(), 1, "the dropped list's entry is pruned");
         // A new list at a reused address takes the entry over.
