@@ -49,6 +49,20 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
     }
 }
 
+/// What the crashing thread was doing (`larp_gpu::pipeline::crash_note`).
+static CRASH_NOTE: std::sync::OnceLock<fn() -> Option<String>> = std::sync::OnceLock::new();
+
+/// Adds `f`'s text to exception reports; it runs in the handler, so must not wait.
+pub fn set_crash_note(f: fn() -> Option<String>) {
+    let _ = CRASH_NOTE.set(f);
+}
+
+fn note_from(f: Option<fn() -> Option<String>>) -> Option<String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f?()))
+        .ok()
+        .flatten()
+}
+
 /// Appends a failure that is not an exception (the host GPU's) to the crash
 /// log, with the title's last debug output, and prints it.
 pub fn log_crash(text: &str) {
@@ -577,6 +591,9 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         code as u32,
         locate(at)
     ));
+    if let Some(note) = note_from(CRASH_NOTE.get().copied()) {
+        line(format!("  {note}"));
+    }
     line(format!(
         "  rax {:#x} rbx {:#x} rcx {:#x} rdx {:#x} rsi {:#x} rdi {:#x} rsp {:#x} rbp {:#x}",
         context.Rax,
@@ -984,6 +1001,16 @@ mod handler_tests {
             unsafe { handler(std::ptr::null_mut()) },
             EXCEPTION_CONTINUE_SEARCH
         );
+    }
+
+    #[test]
+    fn crash_note_is_called_safely() {
+        assert_eq!(note_from(None), None);
+        assert_eq!(
+            note_from(Some(|| Some("make of n".into()))).as_deref(),
+            Some("make of n")
+        );
+        assert_eq!(note_from(Some(|| panic!("note"))), None);
     }
 }
 

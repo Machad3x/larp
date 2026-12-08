@@ -966,6 +966,11 @@ pub(crate) fn removal_note() -> String {
     blobs::removal_note()
 }
 
+/// The crashing thread's pipeline creation, for `larp_loader::set_crash_note`.
+pub fn crash_note() -> Option<String> {
+    blobs::crash_note()
+}
+
 /// `dump` prints every thread's stack (`larp_loader::dump_stacks`); the
 /// stall observer calls it once a run, at its second report of a stall
 /// (`crate::stall`).

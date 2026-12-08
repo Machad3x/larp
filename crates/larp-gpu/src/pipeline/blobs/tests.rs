@@ -519,3 +519,51 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     assert_eq!(in_play_counts(), (from_blob, compiled));
 }
+
+#[test]
+fn crash_note_names_the_creation_of_the_crashing_thread() {
+    let calls = vec![
+        (7, "make", "a mesh".to_owned(), 1_000),
+        (9, "load", "b ps".to_owned(), 2_000),
+    ];
+    assert_eq!(crash_note_text(8, &calls, 5_000), None);
+    let note = crash_note_text(7, &calls, 5_000).unwrap();
+    assert!(
+        note.starts_with(
+            "pipeline creation on this thread (7): make of a mesh running for 4.0 ms;"
+        )
+    );
+    assert!(
+        note.ends_with("load of b ps running for 3.0 ms on thread 9"),
+        "{note}"
+    );
+}
+
+#[test]
+fn crash_note_follows_a_live_creation() {
+    let (held, wait_held) = std::sync::mpsc::channel();
+    let (release, wait_release) = std::sync::mpsc::channel::<()>();
+    let worker = std::thread::spawn(move || {
+        label("crash-note-test shaders".into());
+        let guard = call("make", "n");
+        // other tests' creations hold CALLS for an instant: try_lock then gives None
+        held.send((0..1000).find_map(|_| {
+            crash_note().or_else(|| {
+                std::thread::yield_now();
+                None
+            })
+        }))
+        .unwrap();
+        wait_release.recv().unwrap();
+        drop(guard);
+        crash_note()
+    });
+    let during = wait_held.recv().unwrap().unwrap();
+    assert!(
+        during.contains("make of n crash-note-test shaders"),
+        "{during}"
+    );
+    assert_eq!(crash_note(), None);
+    release.send(()).unwrap();
+    assert_eq!(worker.join().unwrap(), None);
+}

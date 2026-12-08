@@ -407,22 +407,53 @@ impl Drop for Call {
 /// For the report when the host device is removed: the pipeline creations
 /// running at that moment.
 pub(crate) fn removal_note() -> String {
-    use std::fmt::Write;
-    let now = crate::host::now_us();
-    let mut text = String::from("pipelines: ");
     let calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
     if calls.is_empty() {
-        text.push_str("no creation running");
+        return "pipelines: no creation running".into();
     }
-    for (i, (thread, what, name, since)) in calls.iter().enumerate() {
-        let _ = write!(
-            text,
-            "{}{what} of {name} running for {:.1} ms on thread {thread}",
-            if i == 0 { "" } else { ", " },
-            now.saturating_sub(*since) as f64 / 1000.0
-        );
+    format!("pipelines: {}", running(&calls, crate::host::now_us()))
+}
+
+fn running(calls: &[(u32, &'static str, String, u64)], now: u64) -> String {
+    let each = calls
+        .iter()
+        .map(|c| format!("{} on thread {}", one(c, now), c.0));
+    each.collect::<Vec<_>>().join(", ")
+}
+
+fn one((_, what, name, since): &(u32, &'static str, String, u64), now: u64) -> String {
+    format!(
+        "{what} of {name} running for {:.1} ms",
+        now.saturating_sub(*since) as f64 / 1000.0
+    )
+}
+
+/// Runs in the crash handler (`larp_loader::set_crash_note`), so it never waits.
+pub(crate) fn crash_note() -> Option<String> {
+    let calls = match CALLS.try_lock() {
+        Ok(calls) => calls,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    let thread = crate::host::thread_id();
+    // the clock is read only by a thread that has a creation, so already set
+    if !calls.iter().any(|c| c.0 == thread) {
+        return None;
     }
-    text
+    crash_note_text(thread, &calls, crate::host::now_us())
+}
+
+fn crash_note_text(
+    thread: u32,
+    calls: &[(u32, &'static str, String, u64)],
+    now: u64,
+) -> Option<String> {
+    let mine = calls.iter().find(|c| c.0 == thread)?;
+    Some(format!(
+        "pipeline creation on this thread ({thread}): {}; all creations running: {}",
+        one(mine, now),
+        running(calls, now)
+    ))
 }
 
 /// A pipeline's name on disk: the hash of what its host
