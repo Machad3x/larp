@@ -758,15 +758,84 @@ impl Structured {
 /// leaves when none is ([`Atom::QuadLive`]) is not the lane's own bit's to take: past it
 /// the console's EXEC is `wqm(live)`, which holds the killed lanes of every quad with a
 /// live lane. The quad reads (`ds_swizzle` and DPP quad permutations, derivatives) after
-/// it take those lanes' values.
+/// it take those lanes' values. A kill with nothing after it that could see a killed
+/// lane ([`quad_blind_after`]) is no source: its quad vote would decide nothing.
 pub fn live_quad_sources(program: &Program) -> HashSet<Value> {
     let mut sources = HashSet::new();
     for inst in program.blocks.iter().flat_map(|b| &b.insts) {
         if inst.name().starts_with("s_wqm_b") {
-            sources.extend(inst.reads.iter().filter(|r| matches!(r.0, Reg::S(_))).map(|r| r.1));
+            let read: Vec<Value> =
+                inst.reads.iter().filter(|r| matches!(r.0, Reg::S(_))).map(|r| r.1).collect();
+            if !quad_blind_after(program, &read) {
+                sources.extend(read);
+            }
         }
     }
     sources
+}
+
+/// Whether nothing past the kill writing the live mask `live` (its dwords, one instruction
+/// writing them all) can see a lane that went on with its quad. Allowed: scalar code
+/// reading neither EXEC dword, EXEC narrowed to `live` (`s_mov`/`s_and`/`s_and_saveexec`
+/// reading every dword of it), scalar loads, `s_branch`, the kill's own SCC branch, and
+/// exports under EXEC narrowed to `live` on every path (lanes outside it are discarded
+/// there). False when no instruction writes `live` (a phi, an input).
+fn quad_blind_after(p: &Program, live: &[Value]) -> bool {
+    let writes = |i: &Inst| !live.is_empty() && live.iter().all(|v| i.writes.iter().any(|w| w.1 == *v));
+    let Some((b0, i0)) = p
+        .blocks
+        .iter()
+        .enumerate()
+        .find_map(|(b, blk)| blk.insts.iter().position(writes).map(|i| (b, i)))
+    else {
+        return false;
+    };
+    let kill_scc = p.blocks[b0].insts[i0].write(Reg::Scc);
+    let execs: &[u8] = if p.wave64 { &[EXEC, EXEC + 1] } else { &[EXEC] };
+    let reads_exec = |i: &Inst| i.read(Reg::S(EXEC)).is_some() || i.read(Reg::S(EXEC + 1)).is_some();
+    let writes_exec = |i: &Inst| i.write(Reg::S(EXEC)).is_some() || i.write(Reg::S(EXEC + 1)).is_some();
+    let narrows = |i: &Inst| {
+        let name = i.name();
+        ["s_mov_b", "s_and_b", "s_and_saveexec_b"].iter().any(|o| name.starts_with(o))
+            && execs.iter().all(|&e| i.write(Reg::S(e)).is_some())
+            && live.iter().all(|v| i.reads.iter().any(|r| r.1 == *v))
+    };
+    // Steps past `i` with `narrowed` (EXEC is within `live` on this path); None: not blind.
+    let step = |i: &Inst, narrowed: bool| -> Option<bool> {
+        let name = i.name();
+        let ok = match &i.fields {
+            Fields::Sopp { .. } if name.starts_with("s_cbranch_scc") => {
+                kill_scc.is_some() && i.read(Reg::Scc) == kill_scc
+            }
+            Fields::Sopp { .. } => !name.starts_with("s_cbranch_"),
+            Fields::Sop { .. } => !reads_exec(i) || narrows(i),
+            Fields::Smem { .. } => name.starts_with("s_load") || name.starts_with("s_buffer_load"),
+            Fields::Exp { .. } => narrowed,
+            _ => false,
+        };
+        ok.then(|| if writes_exec(i) { narrows(i) } else { narrowed })
+    };
+    let n = p.blocks.len();
+    let mut seen = vec![false; 2 * n];
+    let mut todo = vec![(b0, i0 + 1, false)];
+    while let Some((b, from, mut narrowed)) = todo.pop() {
+        let blk = &p.blocks[b];
+        for i in &blk.insts[from.min(blk.insts.len())..] {
+            match step(i, narrowed) {
+                Some(x) => narrowed = x,
+                None => return false,
+            }
+        }
+        if blk.exit == Exit::Indirect {
+            return false;
+        }
+        for s in blk.exit.successors() {
+            if !std::mem::replace(&mut seen[s + n * usize::from(narrowed)], true) {
+                todo.push((s, 0, narrowed));
+            }
+        }
+    }
+    true
 }
 
 thread_local! {
@@ -2081,5 +2150,77 @@ mod tests {
         let (x, y) = (Bool(n - 1), Bool(n - 2));
         assert_eq!(b.xor(x, y), c.xor(x, y));
         assert_eq!(b.nodes, c.nodes);
+    }
+
+    /// A wave64 pixel program (PS_CascadeShadows, e81f634f4832432c) that kills and then only
+    /// exports null, with `between` after its `s_wqm` of the live mask; whether the kill's
+    /// live mask is a [`live_quad_sources`] source.
+    fn kill_is_quad_source(between: &[u32]) -> bool {
+        let n = between.len() as u32;
+        let mut words = vec![
+            0xBE92_047E,     // s_mov_b64 s[18:19], exec
+            0xBEFE_0A7E,     // s_wqm_b64 exec, exec
+            0xBE80_047E,     // s_mov_b64 s[0:1], exec
+            0x7C28_0002,     // v_cmpx_gt_f32 exec, s2, v0
+            0x8A92_7E12,     // s_andn2_b64 s[18:19], s[18:19], exec (the kill)
+            0xBF84_0006 + n, // s_cbranch_scc0 to the second exit
+            0xBE82_0A12,     // s_wqm_b64 s[2:3], s[18:19]
+        ];
+        words.extend(between);
+        words.extend([
+            0x87FE_0200, // s_and_b64 exec, s[0:1], s[2:3]
+            0x87FE_127E, // s_and_b64 exec, exec, s[18:19]
+            0xF800_1890,
+            0x0000_0000, // exp null done vm
+            0xBF81_0000, // s_endpgm
+            0x87FE_127E, // s_and_b64 exec, exec, s[18:19]
+            0xBEFE_0412, // s_mov_b64 exec, s[18:19]
+            0xF800_1890,
+            0x0000_0000, // exp null done vm
+            0xBF81_0000, // s_endpgm
+        ]);
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&code, true, 4).expect("ir::build");
+        let kill = p
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .find(|i| i.name() == "s_andn2_b64")
+            .and_then(|i| i.write(Reg::S(18)))
+            .expect("the kill");
+        live_quad_sources(&p).contains(&kill)
+    }
+
+    #[test]
+    fn a_kill_nothing_after_sees_is_no_quad_source() {
+        assert!(!kill_is_quad_source(&[]));
+    }
+
+    #[test]
+    fn a_kill_a_sample_follows_is_a_quad_source() {
+        // image_sample v0, v[2:3], s[0:7], s[28:31] dmask:0x8 (implicit derivatives)
+        assert!(kill_is_quad_source(&[0xF080_0808, 0x00E0_0002]));
+    }
+
+    #[test]
+    fn an_export_under_exec_not_narrowed_to_live_keeps_the_quad_source() {
+        // s_mov_b64 exec, s[2:3] (the wqm, not the live mask); exp mrt0, v0, v1, v2, v3 done vm
+        assert!(kill_is_quad_source(&[0xBEFE_0402, 0xF800_180F, 0x0302_0100]));
+    }
+
+    #[test]
+    fn reading_exec_hi_keeps_the_quad_source() {
+        // s_mov_b32 s4, exec_hi
+        assert!(kill_is_quad_source(&[0xBE84_037F]));
+        // s_cmp_lg_u32 exec_hi, 0; s_cbranch_scc1 +1; s_nop 0
+        assert!(kill_is_quad_source(&[0xBF07_807F, 0xBF85_0001, 0xBF80_0000]));
+    }
+
+    #[test]
+    fn a_branch_not_on_the_kills_scc_keeps_the_quad_source() {
+        // s_cbranch_vccz +1; s_nop 0
+        assert!(kill_is_quad_source(&[0xBF86_0001, 0xBF80_0000]));
+        // s_cmp_eq_u32 s4, 0; s_cbranch_scc1 +1; s_nop 0
+        assert!(kill_is_quad_source(&[0xBF06_8004, 0xBF85_0001, 0xBF80_0000]));
     }
 }
