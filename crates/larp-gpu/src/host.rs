@@ -3441,7 +3441,7 @@ pub(crate) struct HostList {
     /// list's is `None` once given back: it holds nothing to run then.
     leases: Mutex<[Option<crate::allocators::Lease>; 3]>,
     /// The pipelines the list binds, for reports of slow submissions.
-    pipelines: Mutex<std::collections::BTreeSet<String>>,
+    pipelines: std::sync::Arc<Pipelines>,
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted, and after
     /// it what the clamp notes about mesh records. In memory the CPU maps.
@@ -3496,7 +3496,7 @@ pub(crate) struct HostList {
     /// The texts of the markers `note_op` and `note_program` set, in order
     /// (for device-removed data without marker texts), with the host GPU
     /// range a copy reads.
-    notes: Mutex<Vec<Note>>,
+    notes: std::sync::Arc<Notes>,
     /// Open PIX `BeginEvent` depth currently recorded into `list` (for balanced `close`).
     pix_depth: std::sync::atomic::AtomicU32,
     /// With `LARP_GPU_TIMING`: a GPU timestamp before each noted command
@@ -3524,6 +3524,83 @@ pub(crate) const STAMPS: u32 = 4096;
 
 /// A marker's text and the host range its command reads.
 type Note = (String, Option<(u64, u64)>);
+type Notes = Mutex<Vec<Note>>;
+type Pipelines = Mutex<std::collections::BTreeSet<String>>;
+/// A host list's notes and pipelines by the pointer of its D3D12 list.
+type Kept = (usize, std::sync::Weak<Notes>, std::sync::Weak<Pipelines>);
+/// What [`list_at`] finds: a list's notes and pipelines.
+type Found = (std::sync::Arc<Notes>, std::sync::Arc<Pipelines>);
+
+/// With device-removed data on, every live host list's notes and
+/// pipelines by its D3D12 list's pointer: the removal report names the
+/// commands of a list of any unfinished submission, not only those of the
+/// flights the reporting thread holds ([`Host::removal_data`]).
+static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
+
+/// Keeps `notes` and `pipelines` for the D3D12 list at `raw`, in place of
+/// what was kept for an earlier list at that address; lists gone are dropped.
+fn keep(kept: &Mutex<Vec<Kept>>, raw: usize, notes: &std::sync::Arc<Notes>, pipelines: &std::sync::Arc<Pipelines>) {
+    let mut kept = kept.lock().unwrap_or_else(|e| e.into_inner());
+    kept.retain(|(at, notes, _)| *at != raw && notes.strong_count() > 0);
+    kept.push((raw, std::sync::Arc::downgrade(notes), std::sync::Arc::downgrade(pipelines)));
+}
+
+/// The lock of `m` if free now. Never waits: the removal report can run
+/// on a thread that holds it.
+fn held_now<T>(m: &Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
+    match m.try_lock() {
+        Ok(held) => Some(held),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+/// The notes and pipelines of the host list whose D3D12 list is at `raw`:
+/// those kept by pointer ([`keep`]), else those of the list among `runs`.
+/// `Err` when the kept lists are busy and no list of `runs` is it.
+fn list_at(kept: &Mutex<Vec<Kept>>, runs: &[&HostList], raw: usize) -> Result<Option<Found>, ()> {
+    let busy = match held_now(kept) {
+        Some(kept) => {
+            let found = kept.iter().find(|(at, ..)| *at == raw);
+            if let Some((Some(notes), Some(pipelines))) = found.map(|(_, n, p)| (n.upgrade(), p.upgrade())) {
+                return Ok(Some((notes, pipelines)));
+            }
+            false
+        }
+        None => true,
+    };
+    match runs.iter().find(|r| r.list.as_raw() as usize == raw) {
+        Some(r) => Ok(Some((r.notes.clone(), r.pipelines.clone()))),
+        None if busy => Err(()),
+        None => Ok(None),
+    }
+}
+
+/// The k-th marker command of `history` named by the k-th of `notes`
+/// (with where `fault_va` falls in the range it reads), and the count of
+/// marker commands: one other than `notes.len()` means a marker went
+/// without its note (or the reverse), and the names are off.
+fn named_markers(
+    history: &[D3D12_AUTO_BREADCRUMB_OP],
+    notes: &[Note],
+    fault_va: Option<u64>,
+) -> (Vec<(u32, String)>, usize) {
+    let at: Vec<usize> = history
+        .iter()
+        .enumerate()
+        .filter(|(_, op)| **op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
+        .map(|(at, _)| at)
+        .collect();
+    let markers = at
+        .iter()
+        .zip(notes)
+        .map(|(&at, (note, range))| {
+            let place = fault_va.zip(*range).map(|(va, r)| fault_in(va, r));
+            (at as u32, format!("{note}{}", place.unwrap_or_default()))
+        })
+        .collect();
+    (markers, at.len())
+}
 
 /// What a title list submitted holds beside its host list
 /// (`crate::list`'s `taking`).
@@ -7902,7 +7979,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::passes::watch(&list);
             let list7 = list.cast::<ID3D12GraphicsCommandList7>()?;
-            Ok(HostList {
+            let made = HostList {
                 list,
                 list7,
                 deferred: Mutex::default(),
@@ -7922,7 +7999,7 @@ impl Host {
                 prelude,
                 behind: OnceLock::new(),
                 leases: Mutex::new([lease, None, None]),
-                pipelines: Mutex::default(),
+                pipelines: Default::default(),
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
@@ -7938,13 +8015,17 @@ impl Host {
                 _alive: Counted::new(),
                 queries: crate::query::OnList::default(),
                 zones: crate::cardzones::OnList::default(),
-                notes: Mutex::default(),
+                notes: Default::default(),
                 pix_depth: std::sync::atomic::AtomicU32::new(0),
                 #[cfg(feature = "diagnostics")]
                 stamps: OnceLock::new(),
                 #[cfg(feature = "diagnostics")]
                 barrier_marks: Mutex::default(),
-            })
+            };
+            if dred_on() {
+                keep(&KEPT, made.list.as_raw() as usize, &made.notes, &made.pipelines);
+            }
+            Ok(made)
         }
     }
 
@@ -11649,7 +11730,16 @@ impl Host {
                 let done = p.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
                 let ours = p.pCommandList.as_ref().map(|l| l.as_raw());
                 let index = runs.iter().position(|r| Some(r.list.as_raw()) == ours);
-                progress.push(format!("{done}/{} {index:?}", p.BreadcrumbCount));
+                // A list of an earlier submission, kept by pointer: named by it.
+                let list = match (index, ours) {
+                    (None, Some(raw)) => match list_at(&KEPT, &[], raw as usize) {
+                        Ok(Some(_)) => format!("kept {raw:?}"),
+                        Ok(None) => "None".to_owned(),
+                        Err(()) => "None (kept lists busy)".to_owned(),
+                    },
+                    _ => format!("{index:?}"),
+                };
+                progress.push(format!("{done}/{} {list}", p.BreadcrumbCount));
                 node = p.pNext;
             }
             text.push_str(&format!("; breadcrumbs (done/count, list) {progress:?}"));
@@ -11673,27 +11763,39 @@ impl Host {
                         "; a list stopped at command {done} of {} (op {})",
                         p.BreadcrumbCount, history[done as usize].0
                     ));
-                    let list = p.pCommandList.as_ref().map(|l| l.as_raw());
-                    let run = runs.iter().find(|r| Some(r.list.as_raw()) == list);
+                    let list = p.pCommandList.as_ref().map(|l| l.as_raw() as usize);
+                    let run = match list.map(|raw| list_at(&KEPT, runs, raw)) {
+                        Some(Ok(run)) => run,
+                        Some(Err(())) => {
+                            text.push_str(" (notes busy)");
+                            None
+                        }
+                        None => None,
+                    };
                     // The k-th marker command is the k-th note.
-                    let markers: Vec<(u32, String)> = run.map_or_else(Vec::new, |r| {
-                        let notes = r.notes.lock().unwrap_or_else(|e| e.into_inner());
-                        history
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, op)| **op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
-                            .zip(notes.iter())
-                            .map(|((at, _), (note, range))| {
-                                let place = fault_va.zip(*range).map(|(va, r)| fault_in(va, r));
-                                (at as u32, format!("{note}{}", place.unwrap_or_default()))
-                            })
-                            .collect()
-                    });
+                    let mut markers = Vec::new();
+                    if let Some((notes, _)) = &run {
+                        match held_now(notes) {
+                            Some(notes) => {
+                                let count;
+                                (markers, count) = named_markers(history, &notes, fault_va);
+                                if count != notes.len() {
+                                    text.push_str(&format!(
+                                        " ({count} markers, {} notes: names may be off)",
+                                        notes.len()
+                                    ));
+                                }
+                            }
+                            None => text.push_str(" (notes busy)"),
+                        }
+                    }
                     if done > 0 {
                         text.push_str(&in_flight(history, &markers, done as usize));
-                    } else if let Some(r) = run {
-                        let pipelines = r.pipelines.lock().unwrap_or_else(|e| e.into_inner());
-                        text.push_str(&format!(", its pipelines {pipelines:?}"));
+                    } else if let Some((_, pipelines)) = &run {
+                        match held_now(pipelines) {
+                            Some(pipelines) => text.push_str(&format!(", its pipelines {pipelines:?}")),
+                            None => text.push_str(", its pipelines busy"),
+                        }
                     }
                 }
                 plain = p.pNext;
@@ -19444,7 +19546,7 @@ pub(crate) mod pix_test_support {
             prelude: OnceLock::new(),
             behind: OnceLock::new(),
             leases: Mutex::new([None, None, None]),
-            pipelines: Mutex::default(),
+            pipelines: Default::default(),
             budget: OnceLock::new(),
             card_budget: OnceLock::new(),
             indirect_args: Mutex::default(),
@@ -19460,7 +19562,7 @@ pub(crate) mod pix_test_support {
             _alive: Counted::new(),
             queries: crate::query::OnList::default(),
             zones: crate::cardzones::OnList::default(),
-            notes: Mutex::default(),
+            notes: Default::default(),
             pix_depth: AtomicU32::new(0),
             #[cfg(feature = "diagnostics")]
             stamps: OnceLock::new(),
@@ -19561,6 +19663,78 @@ mod nvidia_driver_version_tests {
             Host::nvidia_driver_version_from_umd(0x0020_0000_0010_0680),
             61_664
         );
+    }
+}
+
+#[cfg(test)]
+mod removal_lists_tests {
+    use super::pix_test_support::mock_host_list;
+    use super::*;
+
+    fn raw(list: &HostList) -> usize {
+        list.list.as_raw() as usize
+    }
+
+    #[test]
+    fn a_list_of_an_older_submission_is_found_by_its_pointer() {
+        let (older, _) = mock_host_list();
+        let (newer, _) = mock_host_list();
+        let kept = Mutex::new(Vec::new());
+        keep(&kept, raw(&older), &older.notes, &older.pipelines);
+        keep(&kept, raw(&newer), &newer.notes, &newer.pipelines);
+        older.notes.lock().unwrap().push(("draw: shadow cascade".to_owned(), None));
+        older.pipelines.lock().unwrap().insert("shadow".to_owned());
+        // The reporting thread holds only the newer flight's lists.
+        let Ok(Some((notes, pipelines))) = list_at(&kept, &[&newer], raw(&older)) else {
+            panic!("the older list is kept by its pointer");
+        };
+        assert_eq!(notes.lock().unwrap()[0].0, "draw: shadow cascade");
+        assert!(pipelines.lock().unwrap().contains("shadow"));
+        // Without it kept, only the lists at hand are found.
+        assert!(matches!(list_at(&Mutex::new(Vec::new()), &[&newer], raw(&older)), Ok(None)));
+        assert!(matches!(list_at(&Mutex::new(Vec::new()), &[&newer], raw(&newer)), Ok(Some(_))));
+    }
+
+    #[test]
+    fn the_kth_marker_is_named_by_the_kth_note_and_a_missing_note_shows() {
+        const DRAW: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED;
+        const MARK: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_SETMARKER;
+        let history = [MARK, DRAW, MARK, MARK, DRAW];
+        let note = |t: &str| (t.to_owned(), None);
+        let notes = [note("draw: sky"), note("pix: Frame"), note("draw: water")];
+        let (markers, count) = named_markers(&history, &notes, None);
+        assert_eq!(count, notes.len());
+        assert_eq!(markers.last(), Some(&(3, "draw: water".to_owned())));
+        assert!(in_flight(&history, &markers, 4).contains("draw: water"));
+        // A marker set with no note pushed: the counts differ.
+        let (_, count) = named_markers(&history, &notes[..2], None);
+        assert_ne!(count, 2);
+    }
+
+    #[test]
+    fn a_dropped_list_goes_and_a_busy_lock_is_not_waited_for() {
+        let kept = Mutex::new(Vec::new());
+        let (gone, _) = mock_host_list();
+        let at = raw(&gone);
+        keep(&kept, at, &gone.notes, &gone.pipelines);
+        drop(gone);
+        assert!(matches!(list_at(&kept, &[], at), Ok(None)));
+        let (live, _) = mock_host_list();
+        keep(&kept, raw(&live), &live.notes, &live.pipelines);
+        assert_eq!(kept.lock().unwrap().len(), 1, "the dropped list's entry is pruned");
+        // A new list at a reused address takes the entry over.
+        let (other, _) = mock_host_list();
+        keep(&kept, raw(&live), &other.notes, &other.pipelines);
+        assert_eq!(kept.lock().unwrap().len(), 1);
+        let Ok(Some((notes, _))) = list_at(&kept, &[], raw(&live)) else { panic!("kept") };
+        assert!(std::sync::Arc::ptr_eq(&notes, &other.notes));
+        // Held on this thread: no wait, and the lists at hand still answer.
+        let held = kept.lock().unwrap();
+        assert!(list_at(&kept, &[], raw(&live)).is_err());
+        assert!(matches!(list_at(&kept, &[&live], raw(&live)), Ok(Some(_))));
+        drop(held);
+        let _notes = live.notes.lock().unwrap();
+        assert!(held_now(&live.notes).is_none());
     }
 }
 
